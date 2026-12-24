@@ -63,7 +63,8 @@ RUN --mount=type=secret,id=ca,required=false --mount=type=bind,from=offline,targ
  && if [ -f /offline/SHA256SUMS ]; then . /offline.env; fi \
  && pip install --no-cache-dir --root-user-action=ignore --require-hashes \
       -r /tmp/build-requirements.txt
-ENV UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+# (No cache: it would stay in the layer, a second copy of PyTorch and CUDA on the build's disk.)
+ENV UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_NO_CACHE=1
 WORKDIR /src
 COPY pyproject.toml uv.lock README.md ./
 # The locked dependencies alone: this layer changes only with uv.lock. Nothing in it is
