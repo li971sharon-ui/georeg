@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
       - name: Make room (the kit carries PyTorch with CUDA's wheels)
@@ -52,7 +52,7 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: false  # deleted below, to make room: nothing would be left to save
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - run: uv sync --frozen
@@ -112,7 +112,7 @@ jobs:
           tar -C release --remove-files -cf - buildkit images \
             | split -b 1900m -d - "parts/georeg-$VERSION-airgap.tar.part-"
           (cd parts && sha256sum georeg-* > SHA256SUMS && cat SHA256SUMS)
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: georeg-${{ steps.version.outputs.version }}-airgap
           path: parts/
