@@ -23,6 +23,9 @@ jobs:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read  # on a pull request, the action lists its commits to scan
     steps:
       - uses: actions/checkout@v7
         with:
