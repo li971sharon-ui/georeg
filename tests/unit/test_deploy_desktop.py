@@ -262,23 +262,35 @@ def test_a_port_in_use_is_passed_over() -> None:
     assert desktop.free_port(free, avoid=[free]) != free
 
 
-def test_only_free_ports_are_offered(layout: Layout) -> None:
+def test_only_free_ports_are_offered(layout: Layout, monkeypatch: pytest.MonkeyPatch) -> None:
+    used: set[int] = {8420, 8620}
+    monkeypatch.setattr(desktop, "_answers", lambda port: port in used)
+    monkeypatch.setattr(desktop, "_bound", lambda port, host: port)
+    site = Site(layout, port=8421)  # another program had 8420, the kept one
+    others = [8520, 8720, 8820, 9420, 9520, 9620]
+    assert site.port_choices() == others  # not running: no port is its own
+    monkeypatch.setattr(Site, "alive", lambda self: True)
+    used.add(8421)  # georeg itself
+    assert site.port_choices() == [8421, *others]
+    assert site.chosen_port(" 8421 ") == 8421
+    assert site.chosen_port("8720") == 8720
+    for port in ("8420", "8620"):
+        with pytest.raises(DesktopError, match="another program"):
+            site.chosen_port(port)
+    used.remove(8420)  # that program is closed: the kept one is offered again
+    assert site.port_choices()[:2] == [8421, 8420]
+    for text in ("", "8o80", "80"):
+        with pytest.raises(DesktopError, match="choose one from"):
+            site.chosen_port(text)
+
+
+def test_a_real_port_in_use_is_not_listed() -> None:
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", 0))
         taken.listen()
         used, free = taken.getsockname()[1], _free()
         assert desktop.free_ports([used, free]) == [free]
-        site = Site(layout, port=free)
-        assert site.port_choices()[:2] == [desktop.DEFAULT_PORT, free]  # kept, and in use
-        assert len(set(site.port_choices())) == len(site.port_choices())
-        site.port = 8620
-        assert site.chosen_port(" 8620 ") == 8620  # georeg's own, though it is in use
-        if used in desktop.PORTS:
-            with pytest.raises(DesktopError, match="another program"):
-                site.chosen_port(str(used))
-    for text in ("", "8o80", "80"):
-        with pytest.raises(DesktopError, match="choose one from"):
-            site.chosen_port(text)
+        assert desktop.free_port(used, host="0.0.0.0") != used  # noqa: S104 (a probe)
 
 
 def test_the_installer_offers_the_windows_ports() -> None:
@@ -290,9 +302,9 @@ def test_the_installer_offers_the_windows_ports() -> None:
 
 def test_a_range_windows_keeps_is_left_for_any_free_port(monkeypatch: pytest.MonkeyPatch) -> None:
     real = desktop._bound
-    monkeypatch.setattr(desktop, "_bound", lambda port: None if port else real(port))
+    monkeypatch.setattr(desktop, "_bound", lambda port, host: None if port else real(port, host))
     assert not 8000 <= desktop.free_port(8000) < 8100
-    monkeypatch.setattr(desktop, "_bound", lambda port: None)
+    monkeypatch.setattr(desktop, "_bound", lambda port, host: None)
     with pytest.raises(DesktopError, match="no free port"):
         desktop.free_port(8000)
 
@@ -406,7 +418,7 @@ def test_a_port_never_costs_the_folders(layout: Layout) -> None:
 
 def test_the_search_for_a_port_ends_at_the_last(monkeypatch: pytest.MonkeyPatch) -> None:
     tried: list[int] = []
-    monkeypatch.setattr(desktop, "_bound", lambda port: tried.append(port) or (port or 9999))
+    monkeypatch.setattr(desktop, "_bound", lambda port, host: tried.append(port) or (port or 9999))
     monkeypatch.setattr(desktop, "_answers", lambda port: port > 65000)
     assert desktop.free_port(65530) == 9999
     assert max(tried) == 65535

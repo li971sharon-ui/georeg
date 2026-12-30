@@ -66,7 +66,8 @@ Role `both` is a coordinator that also processes.
 The questions list ports that are free on this machine, and do not take one that another
 program uses. With `--yes`, a port that is taken stops the set-up, which names free ones
 (`--checks warn` goes on). Give NGINX and the firewall the ports you chose. Run again, the
-questions offer the ports georeg has; `--yes` needs them given again.
+questions offer the ports georeg had, if they are free or it is running on them; `--yes`
+needs them given again.
 
 ## What it does
 

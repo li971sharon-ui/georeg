@@ -289,40 +289,43 @@ def stop_database(layout: Layout, run: Run) -> None:
         _pg_ctl(layout, run, "stop", "-m", "fast")
 
 
-def free_port(preferred: int, avoid: Iterable[int] = ()) -> int:
+def free_port(preferred: int, avoid: Iterable[int] = (), host: str = PG_HOST) -> int:
     """``preferred`` when nothing on this PC uses it (another user's georeg, the MSI's
     services), else a free port near it, else any: Windows can keep a whole range of ports
-    for Hyper-V, WSL or Docker."""
+    for Hyper-V, WSL or Docker. ``host`` is the address to listen on."""
     skip = set(avoid)
     for port in [*range(preferred, min(preferred + 100, 65536)), *[0] * 10]:  # 0: one Windows picks
-        found = _bound(port)
-        # Windows lets 127.0.0.1 be bound beside a program that listens on every address.
-        if found is not None and found not in skip and not _answers(found):
+        found = _usable(port, host)
+        if found is not None and found not in skip:
             return found
     raise DesktopError("no free port on this PC")
-
-
-def _is_free(port: int) -> bool:
-    return _bound(port) is not None and not _answers(port)
 
 
 def free_ports(ports: Sequence[int] = OFFERED_PORTS) -> list[int]:
     """Those of ``ports`` nothing on this PC uses now, in their order. All are tried at
     once: Windows takes its time to say that nothing answers."""
     with ThreadPoolExecutor(len(ports)) as pool:
-        return [p for p, free in zip(ports, pool.map(_is_free, ports), strict=True) if free]
+        found = pool.map(_usable, ports)
+        return [port for port in found if port is not None]
 
 
-def _bound(port: int) -> int | None:
-    """The port a program of ours could listen on, asked for ``port``; None if it is not
-    to be had."""
+def _usable(port: int, host: str = PG_HOST) -> int | None:
+    """The port georeg can have, asked for ``port`` (0: any); None when it is in use."""
+    found = _bound(port, host)
+    # Windows lets 127.0.0.1 be bound beside a program that listens on every address.
+    return None if found is None or _answers(found) else found
+
+
+def _bound(port: int, host: str) -> int | None:
+    """The port a program of ours could listen on at ``host``, asked for ``port``; None if
+    it is not to be had."""
     with socket.socket() as probe:
         if sys.platform == "win32":  # pragma: no cover (Windows shares ports otherwise)
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         else:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            probe.bind((PG_HOST, port))
+            probe.bind((host, port))
         except OSError:
             return None
         return int(probe.getsockname()[1])
@@ -390,9 +393,11 @@ class Site:
                      "-c unix_socket_directories=")  # fmt: skip
 
     def port_choices(self) -> list[int]:
-        """The ports to choose from: the one kept, the one in use, and those free now."""
-        own = dict.fromkeys((load_port(self.layout), self.port))
-        return [*own, *(p for p in free_ports() if p not in own)]
+        """The ports to choose from: the one georeg is on, the one kept and the installer's,
+        those in use by other programs left out."""
+        mine = [self.port] if self.alive() else []
+        others = dict.fromkeys((load_port(self.layout), *OFFERED_PORTS))
+        return [*mine, *free_ports([p for p in others if p not in mine])]
 
     def chosen_port(self, text: str) -> int:
         """The port the user picked or typed, if georeg can have it."""
@@ -401,7 +406,7 @@ class Site:
         except ValueError:
             raise DesktopError(f"{text.strip() or 'nothing'} is not a port: choose one from "
                                "the list, or type a number") from None  # fmt: skip
-        if port not in (self.port, load_port(self.layout)) and not _is_free(port):
+        if not (port == self.port and self.alive()) and _usable(port) is None:
             raise DesktopError(f"another program on this PC uses port {port}: choose another")
         return port
 
@@ -728,18 +733,20 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
         frame = ttk.Frame(top, padding=16)
         frame.grid()
         ttk.Label(frame, wraplength=400, justify="left",
-                  text="Two programs cannot use one port at the same time. The list has georeg's "
-                       "own port and others that are free now. You can also type a number from "
+                  text="Two programs cannot use one port at the same time. The list has the port "
+                       "georeg is on and others that are free now. You can also type a number from "
                        f"{PORTS[0]} to {PORTS[-1]}.").grid(
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))  # fmt: skip
-        box = ttk.Combobox(frame, values=[str(p) for p in self.site.port_choices()], width=10)
-        box.set(str(kept))
+        choices = self.site.port_choices()
+        box = ttk.Combobox(frame, values=[str(p) for p in choices], width=10)
+        box.set(str(self.site.port if self.site.port in choices or not choices else choices[0]))
         box.grid(row=1, column=0, sticky="w")
 
         def save() -> None:
             try:
                 port = self.site.chosen_port(box.get())
-                if port != kept:
+                change = port != kept or port != self.site.port
+                if change:
                     ask = "georeg restarts on the new port, and they go on after it. Restart now?"
                     if not self._may_stop(ask, top) or self.stop.is_set():
                         return  # an installer may be stopping georeg meanwhile
@@ -748,7 +755,7 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
                 messagebox.showerror("georeg", str(exc), parent=top)
                 return
             top.destroy()
-            if port != kept:
+            if change:
                 self.browse = True  # the page that is open is at the old address
                 self.start()
 

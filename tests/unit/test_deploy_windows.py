@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import socket
+import subprocess
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -24,6 +25,7 @@ from georeg.deploy.windows import (
     check_argv,
     check_ports,
     listed,
+    service_runs,
     setup,
 )
 from georeg.jobs.postgres import read_password
@@ -464,12 +466,38 @@ def test_a_taken_port_is_named_with_a_free_one(layout: Layout) -> None:
     assert check_ports(layout, worker) == []  # it listens on none
 
 
-def test_its_own_ports_are_kept_though_it_runs(layout: Layout) -> None:
-    with _taken() as web, _taken() as database:  # its own services, still running
-        own = Options(port=web.getsockname()[1], pg_port=database.getsockname()[1])
-        assert not any(f.ok for f in check_ports(layout, own))  # another program's, so far
+def test_its_own_ports_are_kept_while_it_runs(layout: Layout) -> None:
+    with _taken() as web, _taken() as database:
+        own = Options(port=web.getsockname()[1], pg_port=database.getsockname()[1],
+                      proxies=("10.0.0.5",))  # fmt: skip
+        assert not any(f.ok for f in check_ports(layout, own, lambda s: True))  # none kept
+        own = replace(own, proxies=())
         _setup(layout, own, Recorder(), _refuse)
-        assert all(f.ok for f in check_ports(layout, own))
+        assert all(f.ok for f in check_ports(layout, own, lambda s: True))
+        # stopped, or uninstalled: whoever has them now is another program
+        assert not any(f.ok for f in check_ports(layout, own, lambda s: False))
+        found = check_ports(layout, own, lambda s: s == COORDINATOR)
+        assert [f.ok for f in found] == [True, False]
+
+
+@pytest.mark.parametrize(
+    ("out", "runs"),
+    [("        TYPE     : 10  WIN32_OWN_PROCESS\n        STATE    : 4  RUNNING\n", True),
+     ("        TYPE     : 10  WIN32_OWN_PROCESS\n        STATE    : 1  STOPPED\n"
+      "        WIN32_EXIT_CODE    : 4  (0x4)\n", False), ("", False)],
+)  # fmt: skip
+def test_whether_a_service_runs(monkeypatch: pytest.MonkeyPatch, out: str, runs: bool) -> None:
+    done = subprocess.CompletedProcess([], 0, stdout=out)
+    monkeypatch.setattr("georeg.deploy.windows.subprocess.run", lambda *a, **kw: done)
+    assert service_runs("georeg-coordinator") is runs
+
+
+def test_no_service_manager_is_no_running_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing(*a: object, **kw: object) -> None:
+        raise FileNotFoundError("sc.exe")
+
+    monkeypatch.setattr("georeg.deploy.windows.subprocess.run", missing)
+    assert not service_runs("georeg-coordinator")
 
 
 def test_checks_is_warn_or_nothing() -> None:
@@ -534,8 +562,6 @@ def test_av_exclusions_are_added_only_when_asked(
 def test_no_defender_is_a_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    import subprocess  # noqa: PLC0415
-
     from georeg import cli  # noqa: PLC0415
 
     def fail(layout: Layout, role: str | None, *, add: bool, run: object = None) -> None:

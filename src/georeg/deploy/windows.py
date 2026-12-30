@@ -362,30 +362,46 @@ def check_argv(layout: Layout, options: Options) -> list[str]:
     return argv
 
 
-def kept_ports(layout: Layout) -> set[int]:
-    """The ports of the coordinator the last install set up here, from its service's
-    configuration: its own, though its services may be running (the same MSI run again
-    does not stop them)."""
+def kept_ports(layout: Layout) -> dict[str, int]:
+    """The ports of the coordinator the last install set up here, by the MSI's names, from
+    its service's configuration."""
     try:
         text = (layout.services / f"{COORDINATOR}.xml").read_text(encoding="utf-8")
     except OSError:
-        return set()
-    return {int(p) for p in re.findall(rf"(?:--port |@{re.escape(PG_HOST)}:)(\d+)", text)}
+        return {}
+    web = re.search(r"--port (\d+)", text)
+    database = re.search(rf"@{re.escape(PG_HOST)}:(\d+)/", text)
+    return {name: int(m[1]) for name, m in (("PORT", web), ("PGPORT", database)) if m}
 
 
-def check_ports(layout: Layout, options: Options) -> list[Finding]:
-    """Whether a coordinator's two ports are free or its own already, each taken one with a
-    free one to give instead."""
+def service_runs(service: str) -> bool:
+    """Whether Windows says ``service`` is running (state 4, in every language)."""
+    try:
+        out = subprocess.run(["sc.exe", "query", service], check=False,  # noqa: S603, S607
+                             capture_output=True, text=True, errors="replace").stdout  # fmt: skip
+    except OSError:
+        return False
+    return re.search(r":\s+4\s+\w", out) is not None
+
+
+def check_ports(layout: Layout, options: Options,
+                runs: Callable[[str], bool] = service_runs) -> list[Finding]:  # fmt: skip
+    """Whether a coordinator's two ports are free, each taken one with a free one to give
+    instead. A port its own service is running on is georeg's: the same MSI run again does
+    not stop the services."""
     from georeg.deploy.desktop import free_port  # noqa: PLC0415 (it imports this module)
 
     if options.role != "coordinator":
         return []
-    found, own = [], kept_ports(layout)
-    for name, port, other in (("PORT", options.port, options.pg_port),
-                              ("PGPORT", options.pg_port, options.port)):  # fmt: skip
-        if port in own:
+    found, kept = [], kept_ports(layout)
+    web_host = "0.0.0.0" if options.proxies else PG_HOST  # noqa: S104 (as setup's)
+    for name, service, host, port, other in (
+        ("PORT", COORDINATOR, web_host, options.port, options.pg_port),
+        ("PGPORT", POSTGRES, PG_HOST, options.pg_port, options.port),
+    ):
+        if kept.get(name) == port and runs(service):
             found.append(Finding(name, True, f"port {port} is georeg's own"))
-        elif (free := free_port(port, avoid=(other,))) == port:
+        elif (free := free_port(port, avoid=(other,), host=host)) == port:
             found.append(Finding(name, True, f"port {port} is free"))
         else:
             found.append(Finding(name, False, f"another program on this machine uses port {port}",

@@ -516,12 +516,30 @@ def test_its_own_ports_are_kept_though_it_runs(
     own = linux.kept_ports(layout)
     assert own == {"--port": 8100, "--worker-port": 50100}
     in_use |= {8000, 8100, 50100}  # it runs, and so does another program
-    options, _ = _ports_asked(in_use, "", "", ports=own)
+    options, _ = _ports_asked(in_use, "", "", ports=own, running=True)
     assert (options.port, options.worker_port) == (8100, 50100)
-    linux.check_ports(before, layout)
+    asked: list[Sequence[str]] = []
+    linux.check_ports(before, layout, lambda argv: asked.append(argv) or 0)
+    assert asked[0] == ["systemctl", "--user", "is-active", "--quiet", "georeg-coordinator.service"]
     with pytest.raises(ValueError, match=r"port 8000: give --port a free one \(8001, 8002"):
-        linux.check_ports(coordinator(given), layout)
+        linux.check_ports(coordinator(given), layout, Recorder())
     linux.check_ports(worker(given), layout)  # it listens on none
+    # its other port is never the default: Enter would be refused each time
+    options, prompts = _ports_asked(in_use, "50100", "", ports=own, running=True)
+    assert (options.port, options.worker_port) == (50100, 50051)
+    assert len(prompts) == 2
+
+
+def test_its_old_ports_are_not_its_own_once_stopped(
+    given: Path, layout: Layout, in_use: set[int]
+) -> None:
+    before = coordinator(given, port=8100, worker_port=50100)
+    linux.setup(before, layout, run=Recorder())
+    in_use.add(8100)  # why it stopped: another program took it
+    options, _ = _ports_asked(in_use, "", "", ports=linux.kept_ports(layout))
+    assert (options.port, options.worker_port) == (8000, 50100)
+    with pytest.raises(ValueError, match="uses port 8100"):
+        linux.check_ports(before, layout, lambda argv: 3)
 
 
 def test_a_port_another_program_listens_on_is_not_free() -> None:
