@@ -43,7 +43,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Final, Literal
 
 from georeg.connectors.vault import load_or_create_key
-from georeg.install_check import powershell
+from georeg.install_check import Finding, powershell
 from georeg.jobs.postgres import connect_from_dsn, read_password
 from georeg.jobs.storage import ROOT_NAME
 from georeg.qa.report import atomic_write
@@ -209,6 +209,8 @@ class Options:
                 raise ValueError(f"root {name} given twice")
         if not (0 < self.port < 65536 and 0 < self.pg_port < 65536):
             raise ValueError("ports must be between 1 and 65535")
+        if self.role == "coordinator" and self.port == self.pg_port:
+            raise ValueError(f"PORT and PGPORT are both {self.port}: they must differ")
         for host in self.public_hosts:
             if not _HOST_NAME.fullmatch(host):
                 raise ValueError(f"a public host is a host name, got {host!r}")
@@ -358,6 +360,37 @@ def check_argv(layout: Layout, options: Options) -> list[str]:
     for r in options.roots:
         argv += ["--root", r]
     return argv
+
+
+def kept_ports(layout: Layout) -> set[int]:
+    """The ports of the coordinator the last install set up here, from its service's
+    configuration: its own, though its services may be running (the same MSI run again
+    does not stop them)."""
+    try:
+        text = (layout.services / f"{COORDINATOR}.xml").read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    return {int(p) for p in re.findall(rf"(?:--port |@{re.escape(PG_HOST)}:)(\d+)", text)}
+
+
+def check_ports(layout: Layout, options: Options) -> list[Finding]:
+    """Whether a coordinator's two ports are free or its own already, each taken one with a
+    free one to give instead."""
+    from georeg.deploy.desktop import free_port  # noqa: PLC0415 (it imports this module)
+
+    if options.role != "coordinator":
+        return []
+    found, own = [], kept_ports(layout)
+    for name, port, other in (("PORT", options.port, options.pg_port),
+                              ("PGPORT", options.pg_port, options.port)):  # fmt: skip
+        if port in own:
+            found.append(Finding(name, True, f"port {port} is georeg's own"))
+        elif (free := free_port(port, avoid=(other,))) == port:
+            found.append(Finding(name, True, f"port {port} is free"))
+        else:
+            found.append(Finding(name, False, f"another program on this machine uses port {port}",
+                                 f"give a free one, such as {name}={free}"))  # fmt: skip
+    return found
 
 
 def _database_worker(layout: Layout, options: Options) -> list[str]:

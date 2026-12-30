@@ -4,6 +4,7 @@ would run are recorded, not run."""
 from __future__ import annotations
 
 import json
+import socket
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -21,6 +22,7 @@ from georeg.deploy.windows import (
     Layout,
     Options,
     check_argv,
+    check_ports,
     listed,
     setup,
 )
@@ -302,6 +304,7 @@ def test_the_cli_passes_a_remote_workers_choices(
         ({"roots": ("w=C:\\a", "w=C:\\b")}, "twice"),
         ({"role": "worker", "dsn": "not-a-dsn"}, "user@host"),
         ({"port": 0}, "ports"),
+        ({"port": 8000, "pg_port": 8000}, "must differ"),
         ({"proxies": ("nginx.example.test",)}, "address or a network"),
         ({"public_hosts": ("https://georeg.example.test",)}, "host name"),
     ],
@@ -439,6 +442,34 @@ def test_failed_install_checks_stop_the_install_before_it_changes_anything(
     assert len(ran) == (code == 0)  # stopped: nothing changed
     kept = data / "logs" / "install-check.txt"  # once installed
     assert ("FAIL  share" in kept.read_text()) if ran else not kept.exists()
+
+
+def _taken() -> socket.socket:
+    taken = socket.socket()
+    taken.bind(("127.0.0.1", 0))
+    taken.listen()
+    return taken
+
+
+def test_a_taken_port_is_named_with_a_free_one(layout: Layout) -> None:
+    with _taken() as web, _taken() as other:
+        port, spare = web.getsockname()[1], other.getsockname()[1]
+        other.close()  # free again
+        found = check_ports(layout, Options(port=port, pg_port=spare))
+        assert [(f.check, f.ok) for f in found] == [("PORT", False), ("PGPORT", True)]
+        assert f"uses port {port}" in found[0].detail
+        assert found[0].fix.startswith("give a free one, such as PORT=")
+        assert not found[0].fix.endswith((f"={port}", f"={spare}"))
+    worker = Options(role="worker", dsn="georeg@db:55433/postgres")
+    assert check_ports(layout, worker) == []  # it listens on none
+
+
+def test_its_own_ports_are_kept_though_it_runs(layout: Layout) -> None:
+    with _taken() as web, _taken() as database:  # its own services, still running
+        own = Options(port=web.getsockname()[1], pg_port=database.getsockname()[1])
+        assert not any(f.ok for f in check_ports(layout, own))  # another program's, so far
+        _setup(layout, own, Recorder(), _refuse)
+        assert all(f.ok for f in check_ports(layout, own))
 
 
 def test_checks_is_warn_or_nothing() -> None:

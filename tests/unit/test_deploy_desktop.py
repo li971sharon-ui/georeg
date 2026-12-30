@@ -262,6 +262,32 @@ def test_a_port_in_use_is_passed_over() -> None:
     assert desktop.free_port(free, avoid=[free]) != free
 
 
+def test_only_free_ports_are_offered(layout: Layout) -> None:
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        used, free = taken.getsockname()[1], _free()
+        assert desktop.free_ports([used, free]) == [free]
+        site = Site(layout, port=free)
+        assert site.port_choices()[:2] == [desktop.DEFAULT_PORT, free]  # kept, and in use
+        assert len(set(site.port_choices())) == len(site.port_choices())
+        site.port = 8620
+        assert site.chosen_port(" 8620 ") == 8620  # georeg's own, though it is in use
+        if used in desktop.PORTS:
+            with pytest.raises(DesktopError, match="another program"):
+                site.chosen_port(str(used))
+    for text in ("", "8o80", "80"):
+        with pytest.raises(DesktopError, match="choose one from"):
+            site.chosen_port(text)
+
+
+def test_the_installer_offers_the_windows_ports() -> None:
+    nsi = Path(__file__).parents[2] / "packaging" / "windows" / "georeg.nsi"
+    lines = nsi.read_text(encoding="utf-8").splitlines()
+    offered = [int(x.split()[-1]) for x in lines if x.strip().startswith("!insertmacro OfferPort")]
+    assert tuple(offered) == desktop.OFFERED_PORTS
+
+
 def test_a_range_windows_keeps_is_left_for_any_free_port(monkeypatch: pytest.MonkeyPatch) -> None:
     real = desktop._bound
     monkeypatch.setattr(desktop, "_bound", lambda port: None if port else real(port))

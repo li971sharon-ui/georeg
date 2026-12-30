@@ -1685,6 +1685,7 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
         Layout,
         Options,
         check_argv,
+        check_ports,
         listed,
         one,
         setup,
@@ -1716,7 +1717,7 @@ def cmd_setup_windows(args: argparse.Namespace) -> int:
 
     # The install checks, before anything changes: a failed one leaves the machine as it was.
     argv = check_argv(layout, options)
-    found = list(findings(argv[0], build_parser().parse_args(argv)))
+    found = [*findings(argv[0], build_parser().parse_args(argv)), *check_ports(layout, options)]
     print(summary(found))  # into the MSI's log
     if checks == "stop" and not passed(found):
         raise ValueError("the install checks failed (above): fix what they name and install "

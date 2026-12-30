@@ -48,6 +48,10 @@
   <data>\logs\install-check.txt. The checks run as SYSTEM: a share the service account
   alone may read is checked as this computer's account.
 
+  A coordinator's web app is on port 8000 and its database on 55433; PORT and PGPORT give
+  others, kept by an upgrade. When another program uses one, the same checks stop the
+  install and the log names a free port to give instead.
+
   AVEXCLUSIONS=1 adds the Microsoft Defender exclusions the Windows operations guide
   recommends (this machine's data folders and a coordinator's postgres.exe, not the
   shares), and an upgrade keeps it; 0 removes them once; by default Defender is left as

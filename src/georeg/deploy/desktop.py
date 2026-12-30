@@ -33,6 +33,7 @@ import traceback
 import urllib.request
 import webbrowser
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Empty, Queue
 from typing import IO, Any, Final
@@ -60,6 +61,8 @@ DEFAULT_PORT: Final = 8420
 PORTS: Final = range(7000, 65536)
 #: The other is the database's own.
 _REFUSED_PORTS: Final = (10080, DEFAULT_PG_PORT)
+#: The ports the installer (georeg.nsi, OfferPort) and the window list, when they are free.
+OFFERED_PORTS: Final = (DEFAULT_PORT, 8520, 8620, 8720, 8820, 9420, 9520, 9620)
 #: The storage root of the folder chosen in the installer.
 WORK: Final = "work"
 #: How long georeg's page may take to answer, in seconds: the first start compiles the
@@ -299,6 +302,17 @@ def free_port(preferred: int, avoid: Iterable[int] = ()) -> int:
     raise DesktopError("no free port on this PC")
 
 
+def _is_free(port: int) -> bool:
+    return _bound(port) is not None and not _answers(port)
+
+
+def free_ports(ports: Sequence[int] = OFFERED_PORTS) -> list[int]:
+    """Those of ``ports`` nothing on this PC uses now, in their order. All are tried at
+    once: Windows takes its time to say that nothing answers."""
+    with ThreadPoolExecutor(len(ports)) as pool:
+        return [p for p, free in zip(ports, pool.map(_is_free, ports), strict=True) if free]
+
+
 def _bound(port: int) -> int | None:
     """The port a program of ours could listen on, asked for ``port``; None if it is not
     to be had."""
@@ -374,6 +388,22 @@ class Site:
                 "-l", str(Path(tool_path(log.parent)) / log.name), "-o",
                      f"-p {self.pg_port} -c listen_addresses={PG_HOST} "
                      "-c unix_socket_directories=")  # fmt: skip
+
+    def port_choices(self) -> list[int]:
+        """The ports to choose from: the one kept, the one in use, and those free now."""
+        own = dict.fromkeys((load_port(self.layout), self.port))
+        return [*own, *(p for p in free_ports() if p not in own)]
+
+    def chosen_port(self, text: str) -> int:
+        """The port the user picked or typed, if georeg can have it."""
+        try:
+            port = check_port(int(text))
+        except ValueError:
+            raise DesktopError(f"{text.strip() or 'nothing'} is not a port: choose one from "
+                               "the list, or type a number") from None  # fmt: skip
+        if port not in (self.port, load_port(self.layout)) and not _is_free(port):
+            raise DesktopError(f"another program on this PC uses port {port}: choose another")
+        return port
 
     def argv(self) -> list[str]:
         """The coordinator's command line, with this PC's workers in its process."""
@@ -686,30 +716,48 @@ class Window:  # pragma: no cover (a screen is needed: the Windows CI runs it)
             finish()
 
     def change_port(self) -> None:
-        """Another port for georeg's page; a change restarts it."""
-        from tkinter import messagebox, simpledialog  # noqa: PLC0415
+        """Another port for georeg's page, from those free now; a change restarts it."""
+        import tkinter as tk  # noqa: PLC0415
+        from tkinter import messagebox, ttk  # noqa: PLC0415
 
-        layout = self.site.layout
-        port = simpledialog.askinteger(
-            "georeg's port", "Two programs cannot use one port at the same time. If another "
-            f"program needs georeg's, give georeg another, from {PORTS[0]} to {PORTS[-1]}:",
-            parent=self.root, initialvalue=load_port(layout))  # fmt: skip
-        if self.stop.is_set() or port is None or port == load_port(layout):
-            return
-        try:
-            check_port(port)
-            if port != self.site.port and free_port(port) != port:
-                raise DesktopError(f"another program on this PC uses port {port}: "
-                                   "choose another")  # fmt: skip
-            ask = "georeg restarts on the new port, and they go on after it. Restart now?"
-            if not self._may_stop(ask, self.root) or self.stop.is_set():
-                return  # an installer may be stopping georeg meanwhile
-            save_port(layout, port)
-        except (DesktopError, OSError, ValueError) as exc:
-            messagebox.showerror("georeg", str(exc), parent=self.root)
-            return
-        self.browse = True  # the page that is open is at the old address
-        self.start()
+        layout, kept = self.site.layout, load_port(self.site.layout)
+        top = tk.Toplevel(self.root)
+        top.title("georeg's port")
+        top.transient(self.root)
+        top.resizable(width=False, height=False)
+        frame = ttk.Frame(top, padding=16)
+        frame.grid()
+        ttk.Label(frame, wraplength=400, justify="left",
+                  text="Two programs cannot use one port at the same time. The list has georeg's "
+                       "own port and others that are free now. You can also type a number from "
+                       f"{PORTS[0]} to {PORTS[-1]}.").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))  # fmt: skip
+        box = ttk.Combobox(frame, values=[str(p) for p in self.site.port_choices()], width=10)
+        box.set(str(kept))
+        box.grid(row=1, column=0, sticky="w")
+
+        def save() -> None:
+            try:
+                port = self.site.chosen_port(box.get())
+                if port != kept:
+                    ask = "georeg restarts on the new port, and they go on after it. Restart now?"
+                    if not self._may_stop(ask, top) or self.stop.is_set():
+                        return  # an installer may be stopping georeg meanwhile
+                    save_port(layout, port)
+            except (DesktopError, OSError, ValueError) as exc:
+                messagebox.showerror("georeg", str(exc), parent=top)
+                return
+            top.destroy()
+            if port != kept:
+                self.browse = True  # the page that is open is at the old address
+                self.start()
+
+        ttk.Button(frame, text="Save", command=save).grid(row=1, column=1, padx=(10, 0))
+        ttk.Button(frame, text="Cancel", command=top.destroy).grid(row=1, column=2, padx=(6, 0))
+        top.bind("<Return>", lambda _: save())
+        top.bind("<Escape>", lambda _: top.destroy())
+        top.grab_set()
+        box.focus_set()
 
     def folders(self) -> None:
         """The folders georeg may use: add one, take one away; a change restarts it."""
