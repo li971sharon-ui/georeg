@@ -44,7 +44,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Final
@@ -71,6 +71,8 @@ COORDINATOR: Final = "georeg-coordinator"
 WORKER: Final = "georeg-worker"
 ROLES: Final = ("coordinator", "worker", "both")
 GPU_CHOICES: Final = ("auto", "gpu", "cpu")
+#: The ports a rootless service may have.
+PORTS: Final = range(1024, 65536)
 #: Where the secrets are inside the containers, and where shares and the cache are.
 IN_SECRETS: Final = PurePosixPath("/run/georeg/secrets")
 IN_SHARES: Final = PurePosixPath("/mnt/georeg")
@@ -162,8 +164,10 @@ class Options:
         if self.dsn and self.password_source is None:
             raise ValueError("--dsn needs --password-file: the database user's password")
         for port in (self.port, self.worker_port):
-            if not 1024 <= port < 65536:  # rootless: no privileged ports
-                raise ValueError("ports must be between 1024 and 65535")
+            if port not in PORTS:
+                raise ValueError(f"ports must be between {PORTS[0]} and {PORTS[-1]}")
+        if self.role != "worker" and self.port == self.worker_port:
+            raise ValueError(f"--port and --worker-port are both {self.port}: they must differ")
         if self.role == "worker":
             self._check_worker()
         else:
@@ -412,6 +416,58 @@ def use_gpu(options: Options, gpus: int, specs: Iterable[Path] = CDI_SPECS) -> b
     return True
 
 
+def port_is_free(port: int) -> bool:
+    """Whether a service could listen on ``port`` on every address of this host."""
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as the services do
+        try:
+            probe.bind(("", port))
+        except OSError:
+            return False
+    return True
+
+
+def free_ports(first: int, avoid: Iterable[int] = (), count: int = 5) -> list[int]:
+    """The first ``count`` free ports from ``first`` on."""
+    skip, found = set(avoid), []
+    for port in range(first, 65536):
+        if port not in skip and port_is_free(port):
+            found.append(port)
+            if len(found) == count:
+                break
+    return found
+
+
+def kept_ports(layout: Layout) -> dict[str, int]:
+    """The ports of the coordinator an earlier run set up here, by flag."""
+    try:
+        unit = (layout.units / f"{COORDINATOR}.container").read_text("utf-8")
+    except OSError:
+        return {}
+    found = re.findall(r"^Exec=.*?--port (\d+) --worker-port (\d+)", unit, re.MULTILINE)
+    return {"--port": int(found[0][0]), "--worker-port": int(found[0][1])} if found else {}
+
+
+def coordinator_runs(run: Run | None = None) -> bool:
+    """Whether the coordinator is running, so that its ports are in use by georeg itself."""
+    return (run or _run)([*SYSTEMCTL, "is-active", "--quiet", f"{COORDINATOR}.service"]) == 0
+
+
+def check_ports(options: Options, layout: Layout, run: Run | None = None) -> None:
+    """Raises when another program has one of a coordinator's ports, naming free ones."""
+    if options.role == "worker":
+        return
+    ports = {"--port": options.port, "--worker-port": options.worker_port}
+    for flag, port in ports.items():
+        if port_is_free(port):
+            continue
+        if port not in kept_ports(layout).values() or not coordinator_runs(run):
+            free = ", ".join(map(str, free_ports(port + 1, avoid=ports.values())))
+            raise ValueError(f"another program on this machine uses port {port}: give {flag} "
+                             f"a free one ({free or 'none above it is'}), and the same to "
+                             "NGINX and the firewall; nothing was changed")  # fmt: skip
+
+
 # ------------------------------------------------------------------ the secrets
 
 
@@ -599,10 +655,51 @@ def _admin_password(options: Options, staging: Path, run: Run) -> None:
 Ask = Callable[[str], str]
 
 
-def interview(ask: Ask, have: argparse.Namespace, kept: Sequence[str] = ()) -> argparse.Namespace:
+#: A coordinator's ports, by flag: what each is, and the usual one.
+_PORTS: Final = {
+    "--port": ("The port NGINX passes the web app to", Options.port),
+    "--worker-port": ("The port NGINX passes workers' gRPC to", Options.worker_port),
+}
+
+
+def _ask_port(ask: Ask, flag: str, other: int | None, own: Mapping[str, int],
+              running: bool) -> int:  # fmt: skip
+    """A port for a coordinator, with those free now shown: the one it had (``own``),
+    if it is free or georeg is ``running`` on it, else the first free one from the usual one
+    on, unless told another."""
+    what, usual = _PORTS[flag]
+    avoid = () if other is None else (other,)
+    free = free_ports(usual, avoid)
+
+    def usable(port: int) -> bool:
+        return port_is_free(port) or (running and port in own.values())
+
+    had = own.get(flag)
+    first = free[0] if free else usual
+    if had is not None and had not in avoid and usable(had):
+        first = had
+    shown = ", ".join(map(str, free)) or "none found"
+    while True:
+        answer = ask(f"{what} (free now: {shown}) [{first}]: ").strip() or str(first)
+        if not (answer.isdecimal() and int(answer) in PORTS):
+            print(f"  (a number from {PORTS[0]} to {PORTS[-1]})")
+        elif int(answer) in avoid:
+            print("  (georeg's other port: choose another)")
+        elif not usable(int(answer)):
+            print(f"  (another program uses port {answer}: choose another)")
+        else:
+            return int(answer)
+
+
+def interview(ask: Ask, have: argparse.Namespace, kept: Sequence[str] = (),
+              ports: Mapping[str, int] | None = None,
+              running: bool = False) -> argparse.Namespace:  # fmt: skip
     """Asks for what the flags left out, in the decision guide's order (role, then where
     the queue is, then the shares and the GPU). ``ask`` returns the answer to a prompt;
-    ``kept`` names the secrets an earlier install left, which it does not ask for again."""
+    ``kept`` names the secrets an earlier install left, which it does not ask for again,
+    and ``ports`` its ports (:func:`kept_ports`), offered first if free or if georeg is
+    ``running`` on them."""
+    own = ports or {}
 
     def question(prompt: str, default: str = "", choices: Sequence[str] = ()) -> str:
         shown = f" [{default}]" if default else ""
@@ -639,6 +736,10 @@ def interview(ask: Ask, have: argparse.Namespace, kept: Sequence[str] = ()) -> a
                                   "HAProxy, or the coordinator's PostgreSQL)")  # fmt: skip
         a.password_file = a.password_file or Path(question("The database password's file"))
     if a.role != "worker":
+        if a.port is None:
+            a.port = _ask_port(ask, "--port", a.worker_port, own, running)
+        if a.worker_port is None:
+            a.worker_port = _ask_port(ask, "--worker-port", a.port, own, running)
         a.trusted_proxy = a.trusted_proxy or many("The site's NGINX servers' addresses")
         a.public_host = a.public_host or many("The names users reach georeg by")
         signed_in = AD_CONFIG in kept or ADMIN_HASH in kept
@@ -688,9 +789,11 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                    help="coordinator: set the local administrator's password first")  # fmt: skip
     p.add_argument("--public-host", action="append", default=[], metavar="NAME")
     p.add_argument("--trusted-proxy", action="append", default=[], metavar="ADDRESS")
-    p.add_argument("--port", type=int, default=Options.port, help="coordinator: the web app's port")
-    p.add_argument("--worker-port", type=int, default=Options.worker_port,
-                   help="coordinator: the port NGINX passes workers' gRPC to")  # fmt: skip
+    p.add_argument("--port", type=int,
+                   help=f"coordinator: the web app's port (default {Options.port})")  # fmt: skip
+    p.add_argument("--worker-port", type=int,
+                   help="coordinator: the port NGINX passes workers' gRPC to (default "
+                        f"{Options.worker_port})")  # fmt: skip
     p.add_argument("--coordinator", action="append", default=[], metavar="URL",
                    help="worker: the coordinator's https address; repeat for standbys")  # fmt: skip
     p.add_argument("--token-file", type=Path, help="worker: its token, issued for this machine")
@@ -715,7 +818,9 @@ def options_from(a: argparse.Namespace) -> Options:
         role=a.role or "", image_registry=a.image_registry or "", version=a.version or "",
         roots=tuple(roots), dsn=a.dsn or "", password_source=a.password_file,
         ad_config=a.ad_config, public_hosts=tuple(a.public_host),
-        proxies=tuple(a.trusted_proxy), port=a.port, worker_port=a.worker_port,
+        proxies=tuple(a.trusted_proxy),
+        port=Options.port if a.port is None else a.port,
+        worker_port=Options.worker_port if a.worker_port is None else a.worker_port,
         coordinators=tuple(a.coordinator), token_source=a.token_file, ca_source=a.ca_file,
         cache_gb=a.cache_gb, gpu=a.gpu or "auto", name=a.name,
         set_admin_password=a.set_admin_password,
@@ -735,8 +840,11 @@ def run_setup(a: argparse.Namespace, ask: Ask = input) -> int:
         layout = Layout.home()
         if not a.yes:
             kept = [p.name for p in layout.secrets.iterdir()] if layout.secrets.is_dir() else []
-            a = interview(ask, a, kept)
+            ports = kept_ports(layout)
+            a = interview(ask, a, kept, ports, bool(ports) and coordinator_runs())
         options = options_from(a)
+        if a.checks == "stop":
+            check_ports(options, layout)
         for unit in setup(options, layout, checks=a.checks):
             print(f"wrote {unit}")
     except (ValueError, OSError, RuntimeError) as exc:

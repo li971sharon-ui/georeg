@@ -53,7 +53,7 @@ Var WorkDir
 Var Port ; empty: the one kept, or georeg's usual one
 Var PortBox
 
-!define USUAL_PORT 8420 ; georeg.deploy.desktop: DEFAULT_PORT, PORTS
+!define USUAL_PORT 8420 ; georeg.deploy.desktop: DEFAULT_PORT, PORTS, OFFERED_PORTS
 
 !define MUI_ICON "georeg.ico"
 !define MUI_UNICON "georeg.ico"

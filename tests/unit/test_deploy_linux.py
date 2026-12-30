@@ -4,6 +4,7 @@ install checks run first, and the questions."""
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -153,6 +154,7 @@ def test_a_workers_answers_are_checked(given: Path, kw: dict[str, object], match
         ({"cache_gb": 4.0}, "sees no share"),
         ({"port": 0}, "between 1024 and 65535"),
         ({"port": 443}, "between 1024 and 65535"),  # rootless: no privileged port
+        ({"port": 50051}, "must differ"),
     ],
 )
 def test_a_coordinators_answers_are_checked(given: Path, kw: dict[str, object], match: str) -> None:
@@ -445,21 +447,30 @@ def test_the_questions_for_a_worker(given: Path) -> None:
     assert options.ca_source == given / "ca.pem"
 
 
-def test_the_questions_for_a_coordinator(given: Path) -> None:
+@pytest.fixture
+def in_use(monkeypatch: pytest.MonkeyPatch) -> set[int]:
+    """The ports other programs use (none of this machine's own is looked at)."""
+    used: set[int] = set()
+    monkeypatch.setattr(linux, "port_is_free", lambda port: port not in used)
+    return used
+
+
+def test_the_questions_for_a_coordinator(given: Path, in_use: set[int]) -> None:
     ask = answers("both", REGISTRY, "1.0.0", "georeg@pg:5432/georeg",
-                  str(given / "db.txt"), "10.0.0.5 10.0.0.6", "georeg.example", "",
+                  str(given / "db.txt"), "", "", "10.0.0.5 10.0.0.6", "georeg.example", "",
                   "", "")  # fmt: skip
     a = linux.interview(ask, linux.parser().parse_args([]))
     assert a.set_admin_password
     assert a.ad_config is None
     # run again on a coordinator that has sign-in: not asked again
     again = answers("both", REGISTRY, "1.1.0", "georeg@pg:5432/georeg",
-                    str(given / "db.txt"), "10.0.0.5", "", "", "")  # fmt: skip
+                    str(given / "db.txt"), "", "", "10.0.0.5", "", "", "")  # fmt: skip
     b = linux.interview(again, linux.parser().parse_args([]), kept=["admin.hash"])
     assert not b.set_admin_password
     assert b.ad_config is None
     options = linux.options_from(a)
     assert options.role == "both"
+    assert (options.port, options.worker_port) == (8000, 50051)
     assert options.proxies == ("10.0.0.5", "10.0.0.6")
     assert options.gpu == "auto"
     assert options.roots == ()
@@ -469,6 +480,98 @@ def test_the_questions_for_a_coordinator(given: Path) -> None:
     options = linux.options_from(linux.interview(ask, linux.parser().parse_args([])))
     assert options.cache_gb == 8.0
     assert options.ca_source is None
+
+
+def _ports_asked(in_use: set[int], *replies: str, **kw: object) -> tuple[Options, list[str]]:
+    """A coordinator's options with its ports answered, and the prompts about them."""
+    argv = ["--role", "coordinator", "--image-registry", REGISTRY, "--version", "1",
+            "--dsn", "georeg@pg:5432/georeg", "--password-file", "db.txt", "--trusted-proxy",
+            "10.0.0.5", "--public-host", "g.example", "--set-admin-password",
+            "--root", "inputs=/srv/inputs"]  # fmt: skip
+    ask = answers(*replies)
+    a = linux.interview(ask, linux.parser().parse_args(argv), **kw)  # type: ignore[arg-type]
+    return linux.options_from(a), ask.prompts  # type: ignore[attr-defined]
+
+
+def test_free_ports_are_offered(in_use: set[int], capsys: pytest.CaptureFixture[str]) -> None:
+    in_use |= {8000, 8002, 50051}
+    options, prompts = _ports_asked(in_use, "", "")
+    assert (options.port, options.worker_port) == (8001, 50052)
+    assert "(free now: 8001, 8003, 8004, 8005, 8006) [8001]" in prompts[0]
+    # a taken one, one that is no port, and georeg's other are asked again
+    options, prompts = _ports_asked(in_use, "8002", "80", "web", "9000", "9000", "9001")
+    assert (options.port, options.worker_port) == (9000, 9001)
+    assert len(prompts) == 6
+    out = capsys.readouterr().out
+    assert "another program uses port 8002" in out
+    assert "georeg's other port" in out
+
+
+def test_its_own_ports_are_kept_though_it_runs(
+    given: Path, layout: Layout, in_use: set[int]
+) -> None:
+    assert linux.kept_ports(layout) == {}
+    before = coordinator(given, port=8100, worker_port=50100)
+    linux.setup(before, layout, run=Recorder())
+    own = linux.kept_ports(layout)
+    assert own == {"--port": 8100, "--worker-port": 50100}
+    in_use |= {8000, 8100, 50100}  # it runs, and so does another program
+    options, _ = _ports_asked(in_use, "", "", ports=own, running=True)
+    assert (options.port, options.worker_port) == (8100, 50100)
+    asked: list[Sequence[str]] = []
+    linux.check_ports(before, layout, lambda argv: asked.append(argv) or 0)
+    assert asked[0] == ["systemctl", "--user", "is-active", "--quiet", "georeg-coordinator.service"]
+    with pytest.raises(ValueError, match=r"port 8000: give --port a free one \(8001, 8002"):
+        linux.check_ports(coordinator(given), layout, Recorder())
+    linux.check_ports(worker(given), layout)  # it listens on none
+    # its other port is never the default: Enter would be refused each time
+    options, prompts = _ports_asked(in_use, "50100", "", ports=own, running=True)
+    assert (options.port, options.worker_port) == (50100, 50051)
+    assert len(prompts) == 2
+
+
+def test_its_old_ports_are_not_its_own_once_stopped(
+    given: Path, layout: Layout, in_use: set[int]
+) -> None:
+    before = coordinator(given, port=8100, worker_port=50100)
+    linux.setup(before, layout, run=Recorder())
+    in_use.add(8100)  # why it stopped: another program took it
+    options, _ = _ports_asked(in_use, "", "", ports=linux.kept_ports(layout))
+    assert (options.port, options.worker_port) == (8000, 50100)
+    with pytest.raises(ValueError, match="uses port 8100"):
+        linux.check_ports(before, layout, lambda argv: 3)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="macOS shares such a port")
+def test_a_port_another_program_listens_on_is_not_free() -> None:
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        assert not linux.port_is_free(port)
+        assert port not in linux.free_ports(port, count=2)
+    assert linux.port_is_free(port)
+    assert linux.free_ports(65536) == []
+
+
+def test_a_taken_port_stops_the_set_up(
+    given: Path, layout: Layout, in_use: set[int], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    in_use.add(8000)
+    ran: list[Options] = []
+    monkeypatch.setattr(linux, "setup", lambda o, layout, checks: ran.append(o) or [])
+    monkeypatch.setattr(linux.Layout, "home", classmethod(lambda cls: layout))
+    monkeypatch.setattr(linux.os, "geteuid", lambda: 1000, raising=False)
+    argv = ["--yes", "--role", "coordinator", "--image-registry", REGISTRY, "--version", "1",
+            "--dsn", "georeg@pg:5432/georeg", "--password-file", str(given / "db.txt"),
+            "--trusted-proxy", "10.0.0.5"]  # fmt: skip
+    assert linux.main(argv) == 2
+    assert "another program on this machine uses port 8000" in capsys.readouterr().err
+    assert not ran
+    assert linux.main([*argv, "--port", "8001"]) == 0
+    assert linux.main([*argv, "--checks", "warn"]) == 0
+    assert [o.port for o in ran] == [8001, 8000]
 
 
 def test_main(
