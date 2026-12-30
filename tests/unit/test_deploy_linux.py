@@ -542,6 +542,7 @@ def test_its_old_ports_are_not_its_own_once_stopped(
         linux.check_ports(before, layout, lambda argv: 3)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="macOS shares such a port")
 def test_a_port_another_program_listens_on_is_not_free() -> None:
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", 0))
